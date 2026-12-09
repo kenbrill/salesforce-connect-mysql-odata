@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Showing Local MySQL Data in Salesforce with Salesforce Connect</title>
+<meta name="description" content="How I exposed a MySQL table to Salesforce as an external object using a read-only OData 4.0 service, then queried it and built a report on it.">
+<style>
+  :root { --bg:#fff; --fg:#1d2433; --muted:#5b6578; --line:#d9dee8; --accent:#0b5cad; --code:#f4f6fa; --note:#eef5ff; --warn:#fff6e5; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#12161f; --fg:#e6e9f0; --muted:#9aa4b8; --line:#2b3345; --accent:#6fb1ff; --code:#1b2130; --note:#162338; --warn:#2b2414; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:17px/1.65 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  main { max-width:760px; margin:0 auto; padding:40px 16px 72px; }
+  h1 { font-size:2rem; line-height:1.25; margin:0 0 .4rem; }
+  h2 { font-size:1.4rem; margin:2.4rem 0 .6rem; padding-top:.4rem; border-top:1px solid var(--line); }
+  h3 { font-size:1.1rem; margin:1.6rem 0 .3rem; }
+  .sub { color:var(--muted); margin:0 0 1.5rem; }
+  a { color:var(--accent); }
+  code, pre { font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+  code { background:var(--code); padding:.1em .35em; border-radius:4px; }
+  pre { background:var(--code); padding:14px 16px; border-radius:8px; overflow-x:auto; margin:1rem 0; }
+  pre code { background:none; padding:0; }
+  table { border-collapse:collapse; width:100%; margin:1rem 0; font-size:.95rem; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; }
+  .flow { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin:1.2rem 0; }
+  .flow span { border:1px solid var(--line); background:var(--code); padding:8px 12px; border-radius:8px; font-size:.9rem; }
+  .flow i { color:var(--muted); font-style:normal; }
+  .note, .warn { padding:12px 16px; border-radius:8px; margin:1.2rem 0; }
+  .note { background:var(--note); } .warn { background:var(--warn); }
+  .note p, .warn p { margin:0; }
+  li { margin:.3rem 0; }
+</style>
+</head>
+<body>
+<main>
+
+<h1>Showing Local MySQL Data in Salesforce with Salesforce Connect</h1>
+<p class="sub">A working proof of concept: a MySQL table on my laptop, queried and reported on inside a Salesforce Developer Edition org without copying the data into Salesforce.</p>
+
+<h2>The goal</h2>
+<p>I wanted to see how Salesforce can use data that lives in an outside database. Salesforce Connect does this by presenting external data as <strong>external objects</strong>. Salesforce reads the rows live whenever a user, query or report asks for them. The data stays in MySQL.</p>
+<p>Salesforce can't connect to MySQL directly, so I needed a middle layer that speaks OData 4.0 over HTTPS.</p>
+
+<div class="flow" aria-label="Architecture">
+  <span>Salesforce report or SOQL</span><i>&rarr;</i>
+  <span><code>Color__x</code> external object</span><i>&rarr;</i>
+  <span>HTTPS tunnel</span><i>&rarr;</i>
+  <span>OData 4.0 service (PHP)</span><i>&rarr;</i>
+  <span>MySQL</span>
+</div>
+
+<h2>What I used</h2>
+<table>
+  <tr><th>Piece</th><th>Choice</th></tr>
+  <tr><td>Salesforce</td><td>Developer Edition org, with the <em>Salesforce Connect: OData 4.0</em> data source type available</td></tr>
+  <tr><td>Database</td><td>Local MariaDB, with a sample table copied from my filament inventory tracker</td></tr>
+  <tr><td>Middle layer</td><td>A small read-only OData 4.0 service written in PHP 8 (PDO)</td></tr>
+  <tr><td>Public address</td><td>Cloudflare quick tunnel (<code>cloudflared</code>)</td></tr>
+</table>
+
+<h2>Step 1: A sample database</h2>
+<p>I created a separate database, <code>sf_odata_sample</code>, and copied one table into it: <code>colors</code>, with 1,185 filament colors (name, hex code, SKU, product URL and so on). My real tracker database wasn't touched, and the copy leaves out user IDs and deleted rows.</p>
+
+<h2>Step 2: A read-only OData service</h2>
+<p>Salesforce expects a service that describes itself and answers a standard set of OData requests. The service exposes one entity set, <code>Colors</code>, keyed on <code>ColorId</code>, and supports:</p>
+<ul>
+  <li>a service document and <code>$metadata</code> (so Salesforce can discover the fields)</li>
+  <li><code>$filter</code>, <code>$select</code>, <code>$orderby</code>, <code>$top</code>, <code>$skip</code> and <code>$count</code></li>
+  <li>lookup by key, such as <code>Colors(38)</code></li>
+  <li>server-side paging, 500 rows at a time with a next link</li>
+</ul>
+
+<h3>Security decisions</h3>
+<ul>
+  <li><strong>Password required.</strong> The service uses HTTP Basic authentication and returns 401 for anything else.</li>
+  <li><strong>Read-only everywhere.</strong> Non-GET requests are refused, and the MySQL user has <code>SELECT</code> on one table only.</li>
+  <li><strong>No raw SQL from the request.</strong> Property names go through a fixed allowlist, and every value is a bound parameter:</li>
+</ul>
+<pre><code>const FIELDS = [
+    'ColorId'      =&gt; ['id',                  'Edm.Int32'],
+    'Name'         =&gt; ['name',                'Edm.String'],
+    'Hex'          =&gt; ['hex',                 'Edm.String'],
+    'Sku'          =&gt; ['sku',                 'Edm.String'],
+    'LastModified' =&gt; ['last_modified',       'Edm.DateTimeOffset'],
+    // ...
+];</code></pre>
+<ul>
+  <li><strong>A real <code>$filter</code> parser.</strong> It supports <code>eq ne gt ge lt le</code>, <code>and or not</code>, <code>contains</code>, <code>startswith</code>, <code>endswith</code> and <code>null</code>. Anything else returns 400, because silently ignoring a filter would make Salesforce show the wrong rows.</li>
+  <li><strong>Local-only secrets.</strong> Passwords live in a git-ignored <code>.env</code>, and the service binds to <code>127.0.0.1</code>.</li>
+</ul>
+
+<h3>Testing</h3>
+<p>I wrote a 32-check test script before trusting it. It covers authentication, metadata, paging, counts, key lookups, filters and sorting. It also sends injection-style input such as <code>Name eq 'a'; DROP TABLE colors</code> and confirms each is rejected with a 400 and no SQL error.</p>
+
+<h2>Step 3: A public HTTPS address</h2>
+<p>Salesforce runs in the cloud, so it can't reach <code>localhost</code>. I opened a Cloudflare quick tunnel to the service. The first attempt failed with a Cloudflare 429 error, and a retry a minute later worked. I checked the public address before using it: 401 without the password, data with it.</p>
+<div class="warn"><p>A tunnel makes the service reachable from the internet, so use test data and a password, and close it when you're done. Free quick tunnels also get a new address each time they start.</p></div>
+
+<h2>Step 4: Connecting Salesforce</h2>
+<ol>
+  <li><strong>Setup &rarr; External Data Sources &rarr; New</strong>, type <em>Salesforce Connect: OData 4.0</em>, with the tunnel URL and the service's username and password.</li>
+  <li><strong>Validate and Sync</strong>, and select <code>Colors</code>. Salesforce created the external object <code>Color__x</code> with a field for each OData property (<code>Name__c</code>, <code>Hex__c</code>, and so on).</li>
+  <li>Queried it in the Developer Console:</li>
+</ol>
+<pre><code>SELECT ExternalId, Name__c, Hex__c, Sku__c FROM Color__x LIMIT 10</code></pre>
+<ol start="4">
+  <li>Ticked <strong>Allow Reports</strong> on the external object, created a custom report type on it, and built a report that ran against the live data.</li>
+</ol>
+
+<h2>Result</h2>
+<p>The query returned colors straight from my local MySQL, and the report worked. Nothing was imported into Salesforce.</p>
+
+<h2>What it costs, and when to use it</h2>
+<p>This ran free in a Developer Edition org. In a production org, Salesforce lists Salesforce Connect as a paid add-on, at <strong>$4,000 per connection per month</strong> on its <a href="https://www.salesforce.com/platform/pricing-add-ons/">platform add-ons pricing page</a>, as I read it. That is list price, and I didn't check it with Salesforce, so confirm before budgeting.</p>
+<div class="note"><p><strong>Rule of thumb:</strong> use Salesforce Connect when the data is large, changes often, or must stay where it lives. For a small table that rarely changes, loading the records with the Bulk API or an integration tool is usually cheaper and gives you real records for triggers, sharing and automation.</p></div>
+
+<h2>Limits I'd plan around</h2>
+<ul>
+  <li>Every view or report is a live call, so speed depends on the database and the service.</li>
+  <li>If the service or tunnel is down, the external object errors.</li>
+  <li>Triggers and some reporting features don't work on external objects.</li>
+  <li>For production, host the service properly instead of using a tunnel to a laptop.</li>
+</ul>
+
+</main>
+</body>
+</html>
